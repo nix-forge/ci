@@ -1537,6 +1537,11 @@ def dispatch_entry(entry: dict[str, Any]) -> bool:
         return False
     base = api(f"repos/{REPOSITORY}/git/commits/{sha}")["parents"][0]["sha"]
     inventory = queue_run_inventory(ref, sha) if SOURCE_CHECKS else None
+    if inventory is not None and set(WORKFLOWS).difference(inventory):
+        # Queue refs can be visible before the Actions API lists native runs.
+        # Refresh once before dispatching fallback work for the same commit.
+        time.sleep(10)
+        inventory = queue_run_inventory(ref, sha)
     validation_runs: list[dict[str, Any]] = []
     for workflow in WORKFLOWS:
         runs = (
