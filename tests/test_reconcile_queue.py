@@ -12,7 +12,7 @@ import subprocess
 import unittest
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 os.environ.setdefault("GH_REPO", "nix-forge/example")
 os.environ.setdefault("QUEUE_WORKFLOWS", '["ci.yml", "dependency-review.yml"]')
@@ -2056,7 +2056,7 @@ class QueueAdvanceTests(unittest.TestCase):
             patch.object(queue.time, "sleep") as sleep,
         ):
             queue.main()
-        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [call(5), call(5), call(5), call(10)])
         self.assertEqual(len(dispatches), 5)
         self.assertTrue(
             all(
@@ -2645,6 +2645,58 @@ class SourceQueueBatchTests(unittest.TestCase):
                 self.assertFalse(self.report())
                 self.assertEqual(self.fixture.writes, [])
 
+    def test_queue_dispatch_rechecks_late_native_runs_before_falling_back(self) -> None:
+        for outcome in ("native", "missing", "moved"):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                fixture = self.fixture
+                native_run = fixture.runs["ci.yml"].pop()
+                native_run.update(event="merge_group", status="queued", conclusion=None)
+
+                def settle(
+                    _seconds: float,
+                    outcome: str = outcome,
+                    fixture: PackageSourceTests = fixture,
+                    native_run: dict[str, Any] = native_run,
+                ) -> None:
+                    if outcome == "native":
+                        fixture.runs["ci.yml"].append(native_run)
+                    elif outcome == "moved":
+                        fixture.head = "b" * 40
+
+                with (
+                    patch.object(queue, "api", side_effect=fixture._api),
+                    patch.object(queue, "SOURCE_CHECKS", fixture.checks),
+                    patch.object(queue, "WORKFLOWS", list(fixture.checks)),
+                    patch.object(queue, "BASE_SHA_WORKFLOWS", ["ci.yml"]),
+                    patch.object(queue.time, "sleep", side_effect=settle) as wait,
+                    patch.object(queue, "publish_dispatch_results") as publish,
+                ):
+                    queue.dispatch_entry(
+                        {"ref": self.ref, "object": {"sha": fixture.sha}}
+                    )
+
+                wait.assert_called_once_with(10)
+                if outcome == "missing":
+                    self.assertEqual(
+                        fixture.writes,
+                        [
+                            (
+                                f"repos/{queue.REPOSITORY}/actions/workflows/ci.yml/dispatches",
+                                {
+                                    "ref": fixture.branch,
+                                    "inputs": {"base_sha": fixture.base},
+                                },
+                            )
+                        ],
+                    )
+                else:
+                    self.assertEqual(fixture.writes, [])
+                if outcome == "native":
+                    runs = publish.call_args.args[2]
+                    self.assertEqual(runs[0]["id"], native_run["id"])
+                    self.assertEqual(runs[0]["event"], "merge_group")
+
     def test_same_sha_main_push_does_not_replace_real_queue_codeql_evidence(
         self,
     ) -> None:
@@ -2753,6 +2805,7 @@ class SourceQueueBatchTests(unittest.TestCase):
             patch.object(queue, "WORKFLOWS", list(old.checks)),
             patch.object(queue, "SOURCE_HEAD", ""),
             patch.object(queue, "SOURCE_ACTIVITY", ""),
+            patch.object(queue.time, "sleep"),
         ):
             queue.main()
         self.assertEqual(len(dispatched), 5)
