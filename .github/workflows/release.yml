@@ -13,7 +13,7 @@ concurrency:
 jobs:
   build:
     name: build and attest source release
-    uses: nix-forge/ci/.github/workflows/slsa-source-release.yml@3397219f631a1224de753c90c1fde49a5402147f # reviewed SLSA builder
+    uses: nix-forge/ci/.github/workflows/slsa-source-release.yml@1efdcf8bc276ad620285d472a79439663e3e3978 # reviewed SLSA builder
     with:
       project_name: nix-forge-ci
       release_notes_directory: docs/releases
