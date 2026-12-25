@@ -37,6 +37,18 @@ form; it does not waive an affectable finding.
 
 ## Update and rollback
 
+`actions/setup-nix/nix-installer.sha256` pins the Nix installer for each runner
+platform. Its version must equal the `determinate-nix-action` version, so a
+Dependabot update of that action fails its tests until the file is refreshed:
+
+```sh
+gh api repos/DeterminateSystems/nix-installer/releases/tags/v3.25.0 --jq '
+  .tag_name as $tag | .assets[]
+  | select(.name | test("^nix-installer-(x86_64|aarch64)-"))
+  | "\(.digest | ltrimstr("sha256:"))  \($tag)/\(.name)"
+' > actions/setup-nix/nix-installer.sha256
+```
+
 Updates are exercised against the repository's contract tests and a
 representative caller. A regression is rolled back by reverting the lockfile,
 action pin, or workflow change, then tracked with a follow-up issue. Emergency

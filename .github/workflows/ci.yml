@@ -27,6 +27,25 @@ jobs:
         run: nix flake check --print-build-logs
       - name: Test attribute discovery against real Nix
         run: nix develop --command python3 scripts/test-nix-attribute-selection.py
+  setup-nix:
+    name: setup-nix (${{ matrix.os }})
+    # Callers install Nix with this revision, so test it on each platform.
+    if: github.event_name != 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./actions/setup-nix # zizmor: ignore[self-repository]
+      - name: Build with the installed Nix
+        run: nix build --no-link --print-build-logs .#validate-workflows
   codeql:
     name: CodeQL
     permissions:
@@ -40,7 +59,7 @@ jobs:
     continue-on-error: true
     name: Queue completion callback
     if: always() && github.event_name == 'workflow_dispatch' && startsWith(github.ref, format('refs/heads/gh-readonly-queue/{0}/', github.event.repository.default_branch))
-    needs: [validate, codeql]
+    needs: [validate, setup-nix, codeql]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:

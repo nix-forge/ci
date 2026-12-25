@@ -87,8 +87,8 @@ binary cache needs a separate measured justification and trusted publication pol
 [cache action inputs](https://github.com/nix-community/cache-nix-action/blob/v7/action.yml),
 [Nix binary-cache trust](https://nix.dev/guides/recipes/add-binary-cache.html).
 
-The pinned Determinate action already defaults its installer source tag to its
-release. Preserve that distribution during consolidation. New GitHub concurrency
+The Nix installer is pinned by SHA-256 at the version of the pinned Determinate
+action. Preserve that distribution during consolidation. New GitHub concurrency
 syntax can exceed the pinned linter's support; ordinary ref-scoped concurrency is
 sufficient here. [Pinned installer metadata](https://github.com/DeterminateSystems/determinate-nix-action/blob/v3.22.3/action.yml),
 [concurrency semantics](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).

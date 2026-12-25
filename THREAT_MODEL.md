@@ -29,6 +29,7 @@ default-branch automation and does not check out pull-request code.
 | A caller gives an action an unsafe input | Contract tests, input validation, quoted environment variables, and pinned references |
 | A pull request obtains write access through a reusable workflow | Empty defaults, explicit job scopes, and no secrets in untrusted jobs |
 | Queue automation changes the wrong pull request or ref | Default-branch-only execution, API metadata checks, and validated queue refs |
+| The Nix installer download is replaced or corrupted | SHA-256 pinned per platform in this repository and checked before the installer runs |
 | A release changes a workflow contract without review | Required tests, DCO, human approval, protected main, and release notes |
 
 Review this model when workflow inputs, token permissions, queue behavior,
