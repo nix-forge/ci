@@ -289,6 +289,34 @@ to the original isolated current evaluations, retaining per-check failure report
 The configured base timeout applies once per batch. Arbitrary Unicode attribute
 names retain JSON-decoded lookup; unselected checks are not forced.
 
+By default the action builds one check at a time. Set `max-jobs` to a number or
+`auto` to build all changed checks in one parallel Nix invocation after the
+comparison. Checks that share dependencies then finish about as fast as with
+`nix flake check`. One failure does not stop the others, and the action names each
+check that has no result. This is a replacement for a full `nix flake check`:
+
+```yaml
+permissions:
+  checks: read
+  contents: read
+steps:
+  - uses: actions/checkout@<commit>
+  - uses: nix-forge/ci/actions/setup-nix@<commit>
+  - run: nix flake check --no-build
+  - uses: nix-forge/ci/actions/flake-checks@<commit>
+    with:
+      system: ${{ matrix.system }}
+      base-success-checks: '["check (${{ matrix.system }})"]'
+      eval-batch-size: '8'
+      max-jobs: auto
+      cores: '0'
+```
+
+`nix flake check --no-build` still evaluates the packages, modules and shells,
+which are not part of `checks`. It cannot write to the store, so an interpolated
+source such as `"${pkgs.path}/file"` fails on a new runner; use
+`pkgs.path + "/file"`. The job summary lists the reused, built and failed checks.
+
 `cache-roots` accepts an absolute job-owned directory. Successful builds use
 hashed-name out-links there instead of `--no-link`, retaining all their outputs
 through post-job cache GC. This is artifact retention, not a substitute for a
