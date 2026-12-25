@@ -119,6 +119,18 @@ mirrors skipped validation as success. `actions/queue-completion` notifies this
 trusted reconciler from dispatched queue runs. Retain the caller's existing
 `Queue completion callback` name and event guard.
 
+List every workflow that reports a required check in `workflows`, and give each a
+`workflow_dispatch` trigger. GitHub starts no workflows for a queue entry of
+`github-actions[bot]`, so a check of an unlisted workflow never reports and the
+entry blocks the queue until it times out. The reconciler looks for this mistake
+twice and names the check in an `::error::` annotation. It does not admit a bot PR
+while a required check on its head comes only from unlisted workflows. The same
+head enters after the list is corrected. It also compares a completely validated
+queue commit with the checks that classic protection and rulesets bind to GitHub
+Actions, which covers later requirement changes and jobs that skip on dispatch.
+Checks of other apps are not compared. The existing permissions suffice; when a
+read fails, the log says so and reconciliation continues as before.
+
 Package-source callers can also notify the reconciler when validation starts and
 finishes. Add optional `source_run_attempt` and `source_activity` dispatch inputs
 to the default-branch reconciler, forwarding them to `source-run-attempt` and

@@ -42,6 +42,16 @@ SOURCE_PREFLIGHT: dict[str, Any] = {}
 SOURCE_LAST_WRITE: float | None = None
 SOURCE_PRODUCER_COMPLETE = False
 PAGE_SIZE = 100
+GITHUB_ACTIONS_APP = 15368
+# A diagnostic read that fails for any of these reasons changes nothing.
+UNREADABLE = (
+    subprocess.CalledProcessError,
+    RuntimeError,
+    LookupError,
+    TypeError,
+    ValueError,
+    AttributeError,
+)
 GH = shutil.which("gh") or "/usr/bin/gh"
 
 
@@ -253,6 +263,16 @@ def admit(pr: dict[str, Any]) -> bool:
         check["bucket"] not in {"pass", "skipping"} for check in required
     ):
         return False
+    unprovided = unlisted_required_checks(number, sha)
+    for name, paths in unprovided.items():
+        print(
+            f"::error::PR #{number} is not admitted: required check {name!r} comes from "
+            f"{paths}, which the `workflows` input of reconcile-queue does not list. "
+            "The merge queue would wait for this check until it times out. "
+            "Add the workflow to that input."
+        )
+    if unprovided:
+        return False
     try:
         graphql(
             "mutation($id:ID!,$sha:GitObjectID!) { enqueuePullRequest(input:"
@@ -278,6 +298,55 @@ def admit(pr: dict[str, Any]) -> bool:
     print(f"PR #{number}: admitted {sha}")
 
     return True
+
+
+def unlisted_required_checks(number: int, sha: str) -> dict[str, list[str]]:
+    """Find required checks that only workflows outside the configured set report.
+
+    Every required check has reported on a head that GitHub can admit, so the
+    real producers are known here. Statuses and checks of other apps still arrive
+    for a queue commit and are never named. A failed read finds nothing.
+
+    Returns:
+        The paths of the unlisted workflows, indexed by the check they provide.
+
+    """
+    owner, name = REPOSITORY.split("/", 1)
+    producers: dict[str, set[str]] = {}
+    try:
+        contexts = graphql(
+            "query($owner:String!,$name:String!,$sha:GitObjectID!,$number:Int!) { "
+            "repository(owner:$owner,name:$name) { object(oid:$sha) { ... on Commit { "
+            "statusCheckRollup { contexts(first:100) { pageInfo { hasNextPage } nodes { "
+            "... on CheckRun { name isRequired(pullRequestNumber:$number) "
+            "checkSuite { workflowRun { file { path } } } } } } } } } } }",
+            owner=owner,
+            name=name,
+            sha=sha,
+            number=number,
+        )["repository"]["object"]["statusCheckRollup"]["contexts"]
+        if contexts["pageInfo"]["hasNextPage"]:
+            raise ValueError("more than 100 checks")
+        for check in contexts["nodes"]:
+            if check.get("isRequired"):
+                run = check["checkSuite"]["workflowRun"] or {}
+                path = (run.get("file") or {}).get("path", "")
+                producers.setdefault(check["name"], set()).add(path)
+    except UNREADABLE as error:
+        print(
+            f"PR #{number}: cannot compare required checks with workflows: "
+            f"{getattr(error, 'stderr', None) or str(error)}"
+        )
+        return {}
+    prefix = ".github/workflows/"
+    return {
+        name: sorted(paths)
+        for name, paths in producers.items()
+        if all(
+            path.startswith(prefix) and path.removeprefix(prefix) not in WORKFLOWS
+            for path in paths
+        )
+    }
 
 
 def automation_file(item: dict[str, str]) -> bool:
@@ -1813,6 +1882,12 @@ def publish_dispatch_results(ref: str, sha: str, runs: list[dict[str, Any]]) -> 
         if not queue_runs_current(sha, runs):
             invalidate_results(ref, sha, latest, leased=True)
             return False
+    if all_passed:
+        warn_missing_required(
+            sha,
+            set(results)
+            | {name for name, item in latest.items() if item.get("state") == "success"},
+        )
     source_required = {name for names in SOURCE_CHECKS.values() for name in names}
     return (
         published_success
@@ -1820,6 +1895,54 @@ def publish_dispatch_results(ref: str, sha: str, runs: list[dict[str, Any]]) -> 
         and all(state == "success" for state in results.values())
         and source_required.issubset(results)
     )
+
+
+def warn_missing_required(sha: str, provided: set[str]) -> None:
+    """Name required checks that a completely validated queue commit still lacks.
+
+    The branch summary and the effective rules need only contents and metadata
+    read access; the branch protection endpoint would need administration. Only
+    checks bound to GitHub Actions are compared, because another app can still
+    report its own. A failed read reports nothing.
+    """
+    branch = quote(DEFAULT_BRANCH, safe="")
+    try:
+        summary = api(f"repos/{REPOSITORY}/branches/{branch}")["protection"]
+        classic = (summary.get("required_status_checks") or {}).get("checks", [])
+        rules = api(f"repos/{REPOSITORY}/rules/branches/{branch}?per_page={PAGE_SIZE}")
+        required = {
+            check["context"]
+            for check in classic
+            if check.get("app_id") == GITHUB_ACTIONS_APP
+        } | {
+            check["context"]
+            for rule in rules
+            if rule["type"] == "required_status_checks"
+            for check in rule["parameters"]["required_status_checks"]
+            if check.get("integration_id") == GITHUB_ACTIONS_APP
+        }
+        missing = sorted(required - provided)
+        # Native events start every workflow, also those that are not configured.
+        if (
+            missing
+            and api(
+                f"repos/{REPOSITORY}/actions/runs?head_sha={sha}&event=merge_group&per_page=1"
+            )["total_count"]
+        ):
+            return
+    except UNREADABLE as error:
+        print(
+            f"Queue commit {sha}: cannot compare required checks with results: "
+            f"{getattr(error, 'stderr', None) or str(error)}"
+        )
+        return
+    for name in missing:
+        print(
+            f"::error::Queue commit {sha}: all configured workflows passed, but none "
+            f"reported the required check {name!r}. The merge queue waits for it until "
+            "it times out. Add its workflow to the `workflows` input of reconcile-queue, "
+            "and make sure that its job runs on workflow_dispatch."
+        )
 
 
 def publish_status(
