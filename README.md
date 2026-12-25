@@ -81,9 +81,13 @@ Validation includes both `action.yml` and `action.yaml` beneath `actions/` and
 `.github/actions/`. Repositories containing only composite actions run the
 applicable action checks without invoking the workflow-only linter.
 
-`actions/setup-nix` installs the tested Determinate Nix version. Store caching
-remains disabled by default. With `cache: 'true'`, `cache-write-mode: read-only`
-restores without saving. The compatible default `auto` retains writes only for
+`actions/setup-nix` installs the tested Determinate Nix version. It downloads the
+installer release named in `actions/setup-nix/nix-installer.sha256` and runs it
+only if its SHA-256 matches that file. A mismatch stops the job before Nix is
+installed. Supported runners are x86_64 and aarch64 Linux and aarch64 macOS.
+
+Store caching remains disabled by default. With `cache: 'true'`,
+`cache-write-mode: read-only` restores without saving. The compatible default `auto` retains writes only for
 trusted default-branch pushes/dispatches; explicit `seed` also permits a scheduled
 default-branch producer and rejects an untrusted event/ref. No input can authorize
 PR or merge-group writes. A seed and its consumers must share `cache-scope` and

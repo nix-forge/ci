@@ -38,7 +38,15 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Download and verify the Nix installer
+      id: installer
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: bash "$ACTION_PATH/../../scripts/fetch-nix-installer.sh"
     - uses: DeterminateSystems/determinate-nix-action@cd3e3d6d91e9e7ba9b416a3ad5e5ea1fbc2c072f # v3.25.0
+      with:
+        source-binary: ${{ steps.installer.outputs.path }}
     - name: Resolve cache policy and effective providers
       id: cache-policy
       shell: bash
