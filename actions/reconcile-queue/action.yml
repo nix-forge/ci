@@ -2,7 +2,7 @@ name: Reconcile merge queue
 description: Admit eligible automation PRs after metadata and inert workflow-source validation.
 inputs:
   workflows:
-    description: JSON array of workflow filenames that must pass.
+    description: JSON array of workflow filenames that must pass. Include every workflow that reports a required check.
     required: true
   automation-branch:
     description: Optional same-repository github-actions bot branch eligible for admission.

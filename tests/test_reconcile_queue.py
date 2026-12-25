@@ -26,6 +26,23 @@ queue = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(queue)
 
 
+def check_rollup(*checks: tuple[str, str | None, bool]) -> dict[str, Any]:
+    """Shape check runs of a PR head as (name, workflow path, required)."""
+    nodes: list[dict[str, Any]] = [
+        {
+            "name": name,
+            "isRequired": required,
+            "checkSuite": {
+                "workflowRun": {"file": {"path": path}} if path is not None else None
+            },
+        }
+        for name, path, required in checks
+    ]
+    # The query selects no fields of a commit status, so GitHub returns {}.
+    contexts = {"pageInfo": {"hasNextPage": False}, "nodes": [*nodes, {}]}
+    return {"object": {"statusCheckRollup": {"contexts": contexts}}}
+
+
 def snapshot_fixture(fixture: Any) -> list[dict[str, Any]]:
     """Expose the same immutable-head statuses as the GraphQL projection."""
     queue.SOURCE_VIEW[fixture.sha] = {
@@ -55,6 +72,7 @@ class ReconcileTests(unittest.TestCase):
         self.existing_runs = 0
         self.changed_files: list[dict[str, str]] = []
         self.writes: list[tuple[str, Any]] = []
+        self.head: Any = check_rollup(("Lint", ".github/workflows/ci.yml", True))
 
     def api(self, path: str, method: str = "GET", data: object = None) -> Any:
         """Record writes and serve controlled API responses.
@@ -96,11 +114,17 @@ class ReconcileTests(unittest.TestCase):
 
         """
         result = subprocess.CompletedProcess([], check_code, '[{"bucket":"pass"}]')
+
+        def respond(query: str, **variables: str | int) -> dict[str, Any]:
+            if "statusCheckRollup" not in query:
+                return {"node": {"mergeQueueEntry": None}}
+            if isinstance(self.head, Exception):
+                raise self.head
+            return {"repository": self.head}
+
         with (
             patch.object(queue, "api", side_effect=self.api),
-            patch.object(
-                queue, "graphql", return_value={"node": {"mergeQueueEntry": None}}
-            ) as graphql,
+            patch.object(queue, "graphql", side_effect=respond) as graphql,
             patch.object(queue.subprocess, "run", return_value=result),
             patch.object(queue.time, "sleep"),
             patch.object(
@@ -139,7 +163,7 @@ class ReconcileTests(unittest.TestCase):
         self.pr["head"]["ref"] = "automation/updates"
         self.assertEqual(self.run_queue().call_count, 0)
         with patch.object(queue, "AUTOMATION_BRANCH", "automation/updates"):
-            self.assertEqual(self.run_queue().call_count, 2)
+            self.assertEqual(self.run_queue().call_count, 3)
         self.assertEqual(self.writes[0][1]["context"], queue.ADMISSION)
 
     def test_dispatch_base_sha_is_a_consumer_contract(self) -> None:
@@ -203,7 +227,7 @@ class ReconcileTests(unittest.TestCase):
         with patch.object(queue, "safe_pin_update", return_value=True) as proof:
             graphql = self.run_queue()
         proof.assert_called_once_with(self.pr, self.changed_files[0])
-        self.assertEqual(graphql.call_count, 2)
+        self.assertEqual(graphql.call_count, 3)
         self.assertEqual(graphql.call_args.kwargs["sha"], self.pr["head"]["sha"])
 
     def test_package_bot_cannot_use_dependabot_pin_exception(self) -> None:
@@ -250,6 +274,76 @@ class ReconcileTests(unittest.TestCase):
         graphql = self.run_queue()
         self.assertEqual(graphql.call_args.kwargs, {"id": "PR_7", "sha": "head"})
         self.assertEqual(self.writes[0][1]["context"], queue.ADMISSION)
+
+    def test_required_check_of_unlisted_workflow_is_named_and_not_admitted(
+        self,
+    ) -> None:
+        """A check that nothing dispatches must not enter and block the queue."""
+        self.head = check_rollup(
+            ("Lint", ".github/workflows/ci.yml", True),
+            ("Build documentation", ".github/workflows/pages.yml", True),
+        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            graphql = self.run_queue()
+        self.assertFalse(
+            any("enqueuePullRequest" in item.args[0] for item in graphql.mock_calls)
+        )
+        # Without an admission status, the same head enters after the correction.
+        self.assertEqual(self.writes, [])
+        errors = [
+            line for line in output.getvalue().splitlines() if line.startswith("::")
+        ]
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].startswith("::error::PR #7 is not admitted"))
+        self.assertIn("'Build documentation'", errors[0])
+        self.assertIn(".github/workflows/pages.yml", errors[0])
+        self.assertIn("`workflows` input", errors[0])
+
+    def test_provided_optional_and_foreign_checks_are_admitted_silently(self) -> None:
+        """Real producers decide, so job naming schemes cannot cause false alarms."""
+        self.head = check_rollup(
+            ("Flake Check (x86_64-linux)", ".github/workflows/ci.yml", True),
+            (
+                "dependency-review / review",
+                ".github/workflows/dependency-review.yml",
+                True,
+            ),
+            ("Shared name", ".github/workflows/unlisted.yml", True),
+            ("Shared name", ".github/workflows/ci.yml", True),
+            ("Optional", ".github/workflows/unlisted.yml", False),
+            ("Other app", None, True),
+            ("CodeQL", "dynamic/github-code-scanning/codeql", True),
+        )
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.run_queue()
+        self.assertEqual(self.writes[0][1]["context"], queue.ADMISSION)
+        self.assertNotIn("::error::", output.getvalue())
+        self.assertNotIn("cannot compare", output.getvalue())
+
+    def test_unreadable_producers_keep_normal_admission(self) -> None:
+        """A missing permission or partial answer must not change admission."""
+        truncated = check_rollup(
+            ("Build documentation", ".github/workflows/pages.yml", True)
+        )
+        truncated["object"]["statusCheckRollup"]["contexts"]["pageInfo"] = {
+            "hasNextPage": True
+        }
+        for head in (
+            subprocess.CalledProcessError(1, [], stderr="HTTP 403"),
+            RuntimeError("Resource not accessible by integration"),
+            {"object": None},
+            truncated,
+        ):
+            self.setUp()
+            self.head = head
+            output = io.StringIO()
+            with self.subTest(head=head), contextlib.redirect_stdout(output):
+                self.run_queue()
+            self.assertEqual(self.writes[0][1]["context"], queue.ADMISSION)
+            self.assertNotIn("::error::", output.getvalue())
+            self.assertIn("cannot compare", output.getvalue())
 
     def test_absent_queue_ref_wait_is_bounded(self) -> None:
         """A delayed or blocked queue must not keep the runner alive indefinitely."""
@@ -411,6 +505,7 @@ class ReconcileTests(unittest.TestCase):
                 "graphql",
                 side_effect=[
                     {"node": {"mergeQueueEntry": None}},
+                    {"repository": self.head},
                     RuntimeError("head changed"),
                 ],
             ),
@@ -673,6 +768,9 @@ class DispatchResultTests(unittest.TestCase):
         self.writes: list[dict[str, Any]] = []
         self.current = self.dispatch_run.copy()
         self.current_sha = "group"
+        self.protection: Any = {"required_status_checks": {"checks": []}}
+        self.rules: list[dict[str, Any]] = []
+        self.native_runs = 0
 
     def api(self, path: str, method: str = "GET", data: object = None) -> Any:
         """Serve run and job metadata and retain published status payloads.
@@ -697,6 +795,14 @@ class DispatchResultTests(unittest.TestCase):
             return {"workflow_runs": [self.current]}
         if "/git/ref/" in path:
             return {"object": {"sha": self.current_sha}}
+        if path.endswith("/branches/main"):
+            if isinstance(self.protection, Exception):
+                raise self.protection
+            return {"protection": self.protection}
+        if "/rules/branches/main?" in path:
+            return self.rules
+        if "/actions/runs?head_sha=group&event=merge_group&" in path:
+            return {"total_count": self.native_runs}
         raise AssertionError(path)
 
     def report(self, runs: list[dict[str, Any]] | None = None) -> None:
@@ -707,6 +813,86 @@ class DispatchResultTests(unittest.TestCase):
                 "group",
                 runs if runs is not None else [self.dispatch_run, self.other],
             )
+
+    def require(self, *names: str, app: int | None = 15368) -> None:
+        """Require checks through classic protection."""
+        self.protection = {
+            "required_status_checks": {
+                "checks": [{"context": name, "app_id": app} for name in names]
+            }
+        }
+
+    def errors(self) -> list[str]:
+        """Report the default runs and collect the emitted error annotations."""
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.report()
+        return [
+            line for line in output.getvalue().splitlines() if line.startswith("::")
+        ]
+
+    def test_required_context_that_nothing_reported_is_named(self) -> None:
+        """A validated commit that still cannot merge needs a visible reason."""
+        rule = {
+            "type": "required_status_checks",
+            "parameters": {
+                "required_status_checks": [
+                    {"context": "Build documentation", "integration_id": 15368}
+                ]
+            },
+        }
+        for source in ("classic", "ruleset"):
+            self.setUp()
+            if source == "classic":
+                self.require("Lint", "Build documentation")
+            else:
+                self.rules = [{"type": "merge_queue", "parameters": {}}, rule]
+            with self.subTest(source=source):
+                errors = self.errors()
+                self.assertEqual(len(errors), 1)
+                self.assertTrue(errors[0].startswith("::error::Queue commit group"))
+                self.assertIn("'Build documentation'", errors[0])
+                self.assertIn("`workflows` input", errors[0])
+                self.assertEqual([item["context"] for item in self.writes], ["Lint"])
+
+    def test_required_job_that_dispatch_skips_is_named(self) -> None:
+        """A listed workflow can still leave its required check unreported."""
+        self.jobs.append({**self.jobs[0], "name": "Build", "conclusion": "skipped"})
+        self.require("Lint", "Build")
+        self.assertEqual(len(self.errors()), 1)
+
+    def test_provided_foreign_and_native_contexts_are_silent(self) -> None:
+        """Only checks that nothing can still report are worth an error."""
+        self.require("Lint")
+        self.assertEqual(self.errors(), [])
+        self.statuses = [{"context": "Published before", "state": "success"}]
+        self.require("Lint", "Published before")
+        self.assertEqual(self.errors(), [])
+        for app in (None, -1, 97978):
+            self.require("Other app", app=app)
+            self.assertEqual(self.errors(), [])
+        self.native_runs = 1
+        self.require("Lint", "Native check")
+        self.assertEqual(self.errors(), [])
+
+    def test_unfinished_or_failed_validation_does_not_compare(self) -> None:
+        """Absent results are expected before the complete workflow set passes."""
+        self.require("Lint", "Build documentation")
+        self.other.update(status="in_progress", conclusion=None)
+        self.assertEqual(self.errors(), [])
+
+    def test_unreadable_requirements_keep_published_results(self) -> None:
+        """A missing permission must not stop or change result publication."""
+        for protection in (
+            subprocess.CalledProcessError(1, [], stderr="HTTP 403"),
+            None,
+            {"enabled": False},
+        ):
+            self.setUp()
+            self.protection = protection
+            with self.subTest(protection=protection):
+                self.assertEqual(self.errors(), [])
+                self.assertEqual([item["state"] for item in self.writes], ["success"])
 
     def test_callback_is_not_a_validation_status(self) -> None:
         """A failed notification must not invalidate successful validation jobs."""
@@ -1030,6 +1216,12 @@ class PackageSourceTests(unittest.TestCase):
         if "/actions/runs?head_sha=" in path:
             runs = [run for group in self.runs.values() for run in group]
             return {"total_count": len(runs), "workflow_runs": runs}
+        if path.endswith(f"/branches/{queue.DEFAULT_BRANCH}"):
+            names = [name for jobs in self.checks.values() for name in jobs]
+            checks = [{"context": name, "app_id": 15368} for name in names]
+            return {"protection": {"required_status_checks": {"checks": checks}}}
+        if "/rules/branches/" in path:
+            return []
         if "/git/commits/" in path:
             return {"parents": self.parents}
         if f"compare/{self.base}...{self.base}" in path:
@@ -1126,7 +1318,7 @@ class PackageSourceTests(unittest.TestCase):
             patch.object(queue.subprocess, "run", return_value=result),
         ):
             self.assertTrue(queue.admit(self.pr))
-            self.assertEqual(graphql.call_count, 2)
+            self.assertEqual(graphql.call_count, 3)
             self.assertEqual(self.writes[-1][1]["context"], queue.ADMISSION)
         self.writes.clear()
         with (
