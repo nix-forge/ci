@@ -10,6 +10,9 @@ inputs:
   cores:
     description: Build cores per check, with zero selecting all available cores.
     default: '2'
+  max-jobs:
+    description: Parallel build jobs, as a number or auto. Above 1, all changed checks build together after the comparison.
+    default: '1'
   base-revision:
     description: Optional base commit used to skip checks with unchanged derivations.
     default: ''
@@ -49,6 +52,7 @@ runs:
         TARGET_SYSTEM: ${{ inputs.system }}
         CHECKS_OUTPUT: ${{ inputs.checks-output }}
         BUILD_CORES: ${{ inputs.cores }}
+        MAX_JOBS: ${{ inputs.max-jobs }}
         BASE_REVISION: ${{ inputs.base-revision || github.event.inputs.base_sha || github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         BASE_SUCCESS_CHECKS: ${{ inputs.base-success-checks }}
         BASE_CHECK_TOKEN: ${{ github.token }}
@@ -70,6 +74,7 @@ runs:
         python3 "$ACTION_PATH/../../scripts/run-flake-checks.py" \
           --system "$TARGET_SYSTEM" \
           --cores "$BUILD_CORES" \
+          --max-jobs "$MAX_JOBS" \
           --output "$CHECKS_OUTPUT" \
           --base-revision "$BASE_REVISION" \
           --base-success-checks "$BASE_SUCCESS_CHECKS" \

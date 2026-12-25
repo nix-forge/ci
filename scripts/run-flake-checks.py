@@ -1,4 +1,4 @@
-"""Build every declared native check in separate, memory-bounded evaluations."""
+"""Build declared native checks after separate, memory-bounded evaluations."""
 
 from __future__ import annotations
 
@@ -137,6 +137,95 @@ def resolve_base_source(revision: str | None) -> str | None:
     )
 
 
+def build_command(max_jobs: str, cores: int) -> list[str]:
+    """Return the shared build invocation without outputs or link options."""
+    return [
+        "nix",
+        "build",
+        *OPTIONS,
+        "--max-jobs",
+        max_jobs,
+        "--cores",
+        str(cores),
+        "--show-trace",
+        "--print-build-logs",
+    ]
+
+
+def link_options(name: str, cache_roots: Path | None) -> list[str]:
+    """Retain an output only when the caller supplied a roots directory."""
+    if cache_roots is None:
+        return ["--no-link"]
+    # Attribute names are arbitrary Unicode, never filesystem names.
+    return ["--out-link", str(cache_roots / hashlib.sha256(name.encode()).hexdigest())]
+
+
+def build_together(
+    targets: dict[str, str], max_jobs: str, cores: int, cache_roots: Path | None
+) -> list[str]:
+    """Build every target in one parallel invocation; return the failed names."""
+    print(f"::group::Build {len(targets)} checks: " + ", ".join(targets), flush=True)
+    result = subprocess.run(
+        [
+            *build_command(max_jobs, cores),
+            "--keep-going",
+            "--no-link",
+            *dict.fromkeys(targets.values()),
+        ],
+        check=False,
+    )
+    print("::endgroup::", flush=True)
+    failed = []
+    if result.returncode:
+        # One exit code covers all targets, so ask the store which are missing.
+        failed = [
+            name
+            for name, target in targets.items()
+            if subprocess.run(
+                ["nix", "path-info", target],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+        ]
+        # A failed invocation never passes, even if every output exists.
+        failed = failed or list(targets)
+    if cache_roots is not None:
+        for name, target in targets.items():
+            if (
+                name not in failed
+                and subprocess.run(
+                    [
+                        *build_command(max_jobs, cores),
+                        *link_options(name, cache_roots),
+                        target,
+                    ],
+                    check=False,
+                ).returncode
+            ):
+                failed.append(name)
+    return failed
+
+
+def summarize(unchanged: list[str], built: list[str], failed: list[str]) -> None:
+    """Show in the job summary which checks ran and which reused the base."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+
+    def names(values: list[str]) -> str:
+        # Attribute names are arbitrary; keep them out of the Markdown syntax.
+        return ", ".join(json.dumps(value) for value in values) or "none"
+
+    with Path(path).open("a") as summary:
+        summary.write(
+            "### Native flake checks\n\n```text\n"
+            f"Same as the base, which passed: {names(unchanged)}\n"
+            f"Built: {names(built)}\n"
+            f"Failed: {names(failed)}\n```\n"
+        )
+
+
 def run(
     system: str,
     *,
@@ -150,6 +239,7 @@ def run(
     weights_path: Path | None = None,
     eval_batch_size: int = 1,
     cache_roots: Path | None = None,
+    max_jobs: str = "1",
 ) -> int:
     """Discover the current check set and report every build failure."""
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", system):
@@ -164,6 +254,8 @@ def run(
         raise ValueError("Base evaluation timeout must be nonnegative")
     if not 1 <= eval_batch_size <= 8:
         raise ValueError("Evaluation batch size must be between one and eight")
+    if not re.fullmatch(r"auto|[1-9][0-9]{0,2}", max_jobs):
+        raise ValueError("Maximum jobs must be auto or between 1 and 999")
     if cache_roots is not None:
         if not cache_roots.is_absolute():
             raise ValueError("Cache roots directory must be absolute")
@@ -212,6 +304,9 @@ def run(
             flush=True,
         )
     failed = []
+    unchanged: list[str] = []
+    built: list[str] = []
+    together: dict[str, str] = {}
     current_batch: dict[str, str | None] = {}
     base_batch: dict[str, str | None] = {}
     for index, name in enumerate(selected_names):
@@ -284,28 +379,24 @@ def run(
                         flush=True,
                     )
                     print("::endgroup::", flush=True)
+                    unchanged.append(name)
                     continue
-        build_command = [
-            "nix",
-            "build",
-            *options,
-            "--max-jobs",
-            "1",
-            "--cores",
-            str(cores),
-            "--show-trace",
-            "--print-build-logs",
-        ]
-        if cache_roots is None:
-            build_command.append("--no-link")
-        else:
-            # Attribute names are arbitrary Unicode, never filesystem names.
-            root_name = hashlib.sha256(name.encode()).hexdigest()
-            build_command.extend(["--out-link", str(cache_roots / root_name)])
-        result = subprocess.run([*build_command, target], check=False)
+        built.append(name)
+        if max_jobs != "1":
+            print("Changed or new; building with the other checks below.", flush=True)
+            print("::endgroup::", flush=True)
+            together[name] = target
+            continue
+        result = subprocess.run(
+            [*build_command(max_jobs, cores), *link_options(name, cache_roots), target],
+            check=False,
+        )
         print("::endgroup::", flush=True)
         if result.returncode:
             failed.append(name)
+    if together:
+        failed.extend(build_together(together, max_jobs, cores, cache_roots))
+    summarize(unchanged, built, failed)
     if failed:
         print("Failed checks: " + ", ".join(failed), flush=True)
     return bool(failed)
@@ -324,6 +415,7 @@ def main() -> None:
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--eval-batch-size", type=int, default=1)
     parser.add_argument("--cache-roots", type=Path)
+    parser.add_argument("--max-jobs", default="1")
     args = parser.parse_args()
     if args.cores < 0:
         parser.error("--cores must be nonnegative")
@@ -369,6 +461,7 @@ def main() -> None:
             weights_path=args.weights,
             eval_batch_size=args.eval_batch_size,
             cache_roots=args.cache_roots,
+            max_jobs=args.max_jobs,
         )
     )
 
